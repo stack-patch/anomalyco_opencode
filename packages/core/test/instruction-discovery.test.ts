@@ -30,6 +30,7 @@ const it = testEffect(Layer.empty)
 
 const instructionLayer = (input: {
   config?: string
+  configDirs?: readonly string[]
   home?: string
   locationServiceLayer: Layer.Layer<Location.Service>
   environmentLayer?: Layer.Layer<Environment.Service>
@@ -64,9 +65,10 @@ const instructionLayer = (input: {
           }),
         ),
         Global.node.replace(
-          input.config || input.home
+          input.config || input.configDirs || input.home
             ? Global.layerWith({
                 ...(input.config ? { config: input.config } : {}),
+                ...(input.configDirs ? { configDirs: input.configDirs } : {}),
                 ...(input.home ? { home: input.home } : {}),
               })
             : tempGlobalLayer,
@@ -962,6 +964,140 @@ describe("ConfigInstructionPlugin.Plugin", () => {
           ),
         }),
       ),
+    ),
+  )
+
+  it.live("falls back across global configDirs for AGENTS.md and scans relative instructions in all of them", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) => {
+        const base = path.join(tmp.path, "base")
+        const override = path.join(tmp.path, "override")
+        const home = path.join(tmp.path, "home")
+        const baseAgents = path.join(base, "AGENTS.md")
+        const overrideAgents = path.join(override, "AGENTS.md")
+        const baseRule = path.join(base, "rules.md")
+        const overrideRule = path.join(override, "rules.md")
+        const run = (project = false) =>
+          Effect.gen(function* () {
+            const discovery = yield* start()
+            const watcher = yield* Watcher.Test
+            return {
+              text: (yield* readInitial(yield* discovery.load())).text,
+              subscriptions: yield* watcher.subscriptions(),
+            }
+          }).pipe(
+            Effect.provide(
+              instructionLayer({
+                config: override,
+                configDirs: [base, override],
+                home,
+                project,
+                instructions: ["rules.md"],
+                locationServiceLayer: Layer.succeed(
+                  Location.Service,
+                  Location.Service.of(location({ directory: AbsolutePath.make(tmp.path) })),
+                ),
+              }),
+            ),
+          )
+        return Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await fs.mkdir(base, { recursive: true })
+            await fs.mkdir(override, { recursive: true })
+            await fs.mkdir(home, { recursive: true })
+            await fs.writeFile(baseAgents, "base-agents")
+            await fs.writeFile(baseRule, "base-rule")
+            await fs.writeFile(overrideRule, "override-rule")
+          })
+          const fallback = yield* run()
+          expect(fallback.subscriptions).toContainEqual({ path: overrideAgents, type: "file" })
+          expect(fallback.subscriptions).toContainEqual({ path: baseAgents, type: "file" })
+          expect(fallback.text).toContain(`Instructions from: ${baseAgents}\nbase-agents`)
+          expect(fallback.text).toContain(`Instructions from: ${baseRule}\nbase-rule`)
+          expect(fallback.text).toContain(`Instructions from: ${overrideRule}\noverride-rule`)
+          yield* Effect.promise(() => fs.writeFile(overrideAgents, "override-agents"))
+          const overridden = yield* run()
+          expect(overridden.text).toContain(`Instructions from: ${overrideAgents}\noverride-agents`)
+          expect(overridden.text).not.toContain(`Instructions from: ${baseAgents}`)
+        })
+      }),
+    ),
+  )
+
+  it.live("re-subscribes missing global AGENTS.md watch after config.updated once the directory appears", () =>
+    tmpdirScoped().pipe(
+      Effect.flatMap((tmp) => {
+        const base = path.join(tmp.path, "base")
+        const override = path.join(tmp.path, "override")
+        const home = path.join(tmp.path, "home")
+        const baseAgents = path.join(base, "AGENTS.md")
+        const subscriptions: Watcher.WatchInput[] = []
+        let baseExists = false
+        const baseWatcher = Watcher.testLayer
+        const dynamicWatcher = Layer.effect(
+          Watcher.Service,
+          Effect.gen(function* () {
+            const inner = yield* Watcher.Service
+            return Watcher.Service.of({
+              subscribe: (input, onReady) => {
+                subscriptions.push(input)
+                if (input.type === "file" && input.path === baseAgents && !baseExists) return Effect.succeed(Stream.empty)
+                return inner.subscribe(input, onReady)
+              },
+            })
+          }),
+        ).pipe(Layer.provide(baseWatcher))
+        const bus = AppNodeBuilder.build(Bus.node)
+        const config = Config.testLayer([])
+        const layer = Layer.mergeAll(
+          baseWatcher,
+          bus,
+          Layer.succeed(HttpClient.HttpClient, respond(() => new Response(null, { status: 404 }))),
+          AppNodeBuilder.build(
+            LayerNode.group([
+              InstructionDiscovery.node,
+              Bus.node,
+              Config.node,
+              Environment.node,
+              FSUtil.node,
+              Global.node,
+              Location.node,
+              Watcher.node,
+            ]),
+            [
+              Bus.node.replace(bus),
+              Config.node.replace(config),
+              InstructionDiscovery.node.replace(InstructionDiscovery.configured({ project: false })),
+              Global.node.replace(Global.layerWith({ config: override, configDirs: [base, override], home })),
+              Location.node.replace(
+                Layer.succeed(
+                  Location.Service,
+                  Location.Service.of(location({ directory: AbsolutePath.make(tmp.path) })),
+                ),
+              ),
+              Watcher.node.replace(dynamicWatcher),
+            ],
+          ),
+        )
+        return Effect.gen(function* () {
+          yield* Effect.promise(() => fs.mkdir(override, { recursive: true }))
+          yield* Effect.promise(() => fs.mkdir(home, { recursive: true }))
+          const events = yield* PubSub.unbounded<ReturnType<typeof configUpdated>>()
+          const discovery = yield* start(host({ event: { subscribe: () => Stream.fromPubSub(events) } }))
+          expect(subscriptions.filter((item) => item.type === "file" && item.path === baseAgents)).toHaveLength(1)
+          baseExists = true
+          yield* Effect.promise(async () => {
+            await fs.mkdir(base, { recursive: true })
+            await fs.writeFile(baseAgents, "first")
+          })
+          yield* triggerAndWait(PubSub.publish(events, configUpdated()).pipe(Effect.asVoid))
+          expect(subscriptions.filter((item) => item.type === "file" && item.path === baseAgents)).toHaveLength(2)
+          expect((yield* readInitial(yield* discovery.load())).text).toContain("first")
+          yield* Effect.promise(() => fs.writeFile(baseAgents, "second"))
+          yield* emitAndWait({ path: baseAgents, type: "update" })
+          expect((yield* readInitial(yield* discovery.load())).text).toContain("second")
+        }).pipe(Effect.provide(layer))
+      }),
     ),
   )
 })
