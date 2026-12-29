@@ -38,7 +38,7 @@ import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionStore } from "@opencode/core/session/store"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
-import { Context, Effect, Exit, Layer, Ref, Scope } from "effect"
+import { Clock, Context, Effect, Exit, Layer, Queue, Ref, Scope } from "effect"
 import { FetchHttpClient } from "effect/http"
 import { languageModel } from "../../../ai/test/lib/model"
 import { noToolCalls, registerToolPlugin } from "../lib/tool"
@@ -151,6 +151,7 @@ await Effect.runPromise(
     const store = Context.get(context, SessionStore.Service)
     const restart = Context.get(context, SessionRestart.Service)
     const locations = Context.get(context, LocationServiceMap.Service)
+    const sweeps = yield* Queue.unbounded<void>()
     const run = Effect.runForkWith(Context.add(yield* Effect.context(), Scope.Scope, yield* Effect.scope))
     process.on("message", (input: { type: string; sessionID: string; generation?: string }) => {
       run(
@@ -250,6 +251,24 @@ await Effect.runPromise(
           if (input.type === "recover") {
             yield* restart.resumeSuspendedSessions
             send({ type: "recovered" })
+          }
+          if (input.type === "run-recovery") {
+            const clock = yield* Clock.Clock
+            yield* Effect.withFiber((recovery) => {
+              const sleep: Clock.Clock["sleep"] = (duration) =>
+                Effect.withFiber((fiber) =>
+                  fiber === recovery
+                    ? Effect.sync(() => send({ type: "swept" })).pipe(Effect.andThen(Queue.take(sweeps)))
+                    : clock.sleep(duration),
+                )
+              // Hold the delay between sweeps while lease heartbeats and child fibers keep real time.
+              const sweepClock: Clock.Clock = Object.assign(Object.create(clock), { sleep })
+              return restart.run.pipe(Effect.provideService(Clock.Clock, sweepClock))
+            })
+            throw new Error("Scheduled recovery stopped")
+          }
+          if (input.type === "advance-sweep") {
+            yield* Queue.offer(sweeps, undefined)
           }
           if (input.type === "finish") {
             yield* gate.release
