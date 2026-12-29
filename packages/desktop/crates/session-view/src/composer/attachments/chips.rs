@@ -207,6 +207,7 @@ fn chips_inner(s: &dyn ops::ChipsOps, p: &Pal) -> Option<El> {
         .key("attachments-scroll")
         .w_full()
         .scroll_x()
+        .scroll_x_wheel(true)
         .on_scroll_offset(|at: ScrollPos| {
             FADE_LEFT.with(|o| o.set(if at.offset[0] > 0.1 { 1.0 } else { 0.0 }));
             FADE_RIGHT.with(|o| o.set(if at.max[0] > 0.0 && at.offset[0] < at.max[0] - 1.0 { 1.0 } else { 0.0 }));

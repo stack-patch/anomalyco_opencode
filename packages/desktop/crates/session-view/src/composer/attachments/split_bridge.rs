@@ -197,7 +197,7 @@ fn chips_unloaded<S: 'static>(p: &Pal, quotes: Vec<El>, has_files: bool) -> El {
     let state = STATE.get().visible();
     let has_quotes = !quotes.is_empty();
     let strip = has_quotes.then(|| {
-        el().key("attachments-scroll").w_full().scroll_x().child(
+        el().key("attachments-scroll").w_full().scroll_x().scroll_x_wheel(true).child(
             row().key("attachments-strip").px(8.0).pt(8.0).pb(4.0).gap(8.0).children(quotes),
         )
     });
