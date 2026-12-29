@@ -47,6 +47,7 @@ import { SessionSchema } from "./schema.js"
 import { SessionStore } from "./store.js"
 import { ThinkingSignature } from "./thinking-signature.js"
 import { SessionBlob } from "./blob.js"
+import { SessionCompletedTurns } from "./completed-turns.js"
 import type { AttachmentPaths } from "./runner/to-llm-message.js"
 import { SubagentDepth } from "./subagent-depth.js"
 
@@ -314,7 +315,11 @@ const layer = Layer.effect(
     ) {
       const model = yield* resolveModel(session, { kind: "primary", agent: agent.id })
       const history = yield* SessionHistory.entriesForRunner(db, session.id, instructions, model)
-      const messages = history.entries.map((entry) => entry.message)
+      const messages = SessionCompletedTurns.prune(
+        history.entries.map((entry) => entry.message),
+        SessionCompletedTurns.enabled(session.parentID, session.metadata) &&
+          (yield* flags.enabled("prune_completed_turns")),
+      )
       const messageSeqs = new Map<string, number>(history.entries.map((entry) => [entry.message.id, entry.seq]))
       return {
         model,

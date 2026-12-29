@@ -15,6 +15,7 @@ import { SessionCompaction } from "@opencode/core/session/compaction"
 import { SessionContext } from "@opencode/core/session/context"
 import { SessionContextUsage } from "@opencode/core/session/context-usage"
 import { routeSystemUpdate } from "@opencode/core/session/context-usage-classify"
+import { Flag } from "@opencode/core/flag"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionSchema } from "@opencode/core/session/schema"
 import {
@@ -29,6 +30,7 @@ import type { Tool } from "@opencode/core/tool"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { DateTime, Effect, Layer, Schema } from "effect"
+import { eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 
 const directory = AbsolutePath.make("/project")
@@ -43,6 +45,7 @@ const mockGlobal = Layer.succeed(Global.Service, {
   home: "/home/dev",
   config: "/home/dev/.config/opencode",
 } as Global.Interface)
+const mockPruneFlags = Layer.mergeAll(mockGlobal, Flag.testLayer([], { overrides: "prune_completed_turns" }))
 
 const seedSession = (db: Database.Interface["db"], id: SessionSchema.ID) =>
   Effect.gen(function* () {
@@ -543,5 +546,101 @@ describe("SessionContextUsage", () => {
         ])
         expect(usage.media.count).toBe(4)
       }),
+  )
+
+  itDb.effect("prunes completed work cards in context usage for opted-in root sessions only", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const sessionID = sid("prune_root")
+      yield* seedSession(db, sessionID)
+      yield* db
+        .update(SessionTable)
+        .set({ metadata: { pruneCompletedTurns: true } })
+        .where(eq(SessionTable.id, sessionID))
+        .run()
+        .pipe(Effect.orDie)
+      yield* insertMsg(db, sessionID, 1, mid("u1"), "user", { text: "do it", time: { created: t0 } })
+      yield* insertMsg(db, sessionID, 2, mid("a1"), "assistant", {
+        agent: Agent.ID.make("build"),
+        model: claudeRef,
+        finish: "tool-calls",
+        tokens: { input: 9000, output: 100, reasoning: 50, cache: { read: 0, write: 0 } },
+        content: [
+          { type: "reasoning", text: "SECRET_THINKING" },
+          { type: "text", text: "let me check" },
+          {
+            type: "tool",
+            id: "call_1",
+            name: "read",
+            state: {
+              status: "completed",
+              input: { path: "a.ts" },
+              content: [{ type: "text", text: "SECRET_TOOL_OUTPUT" }],
+            },
+            time: { created: t0 + 1, ran: t0 + 1, completed: t0 + 2 },
+          },
+        ],
+        time: { created: t0 + 1, completed: t0 + 2 },
+      })
+      yield* insertMsg(db, sessionID, 3, mid("a2"), "assistant", {
+        agent: Agent.ID.make("build"),
+        model: claudeRef,
+        finish: "stop",
+        tokens: { input: 9500, output: 20, reasoning: 0, cache: { read: 0, write: 0 } },
+        content: [{ type: "text", text: "Final answer." }],
+        time: { created: t0 + 3, completed: t0 + 4 },
+      })
+      yield* insertMsg(db, sessionID, 4, mid("i1"), "idle", { outcome: "succeeded", time: { created: t0 + 5 } })
+
+      const unpruned = yield* SessionContextUsage.get({ sessionID }).pipe(Effect.provide(mockGlobal))
+      expect(unpruned.window.measured).toBeGreaterThanOrEqual(9000)
+
+      const usage = yield* SessionContextUsage.get({ sessionID }).pipe(Effect.provide(mockPruneFlags))
+      Schema.decodeUnknownSync(SessionContextUsageSchema.Info)(usage)
+      expect(usage.window.measured).toBe(0)
+      expect(usage.estimatedTotal).toBeGreaterThan(0)
+      expect(usage.estimatedTotal).toBeLessThan(1000)
+      const chatItems = usage.buckets.find((bucket) => bucket.id === "chat")?.items ?? []
+      expect(chatItems.some((item) => item.label.includes("Final answer."))).toBe(true)
+      expect(chatItems.some((item) => item.label.includes("let me check"))).toBe(false)
+      expect(usage.steps).toHaveLength(0)
+
+      // Child session keeps its work cards even when metadata carries the flag.
+      const childID = sid("prune_child")
+      yield* seedSession(db, childID)
+      yield* db
+        .update(SessionTable)
+        .set({ parent_id: sessionID, metadata: { pruneCompletedTurns: true } })
+        .where(eq(SessionTable.id, childID))
+        .run()
+        .pipe(Effect.orDie)
+      yield* insertMsg(db, childID, 1, mid("cu1"), "user", { text: "do it", time: { created: t0 } })
+      yield* insertMsg(db, childID, 2, mid("ca1"), "assistant", {
+        agent: Agent.ID.make("build"),
+        model: claudeRef,
+        finish: "tool-calls",
+        tokens: { input: 9000, output: 100, reasoning: 50, cache: { read: 0, write: 0 } },
+        content: [
+          {
+            type: "tool",
+            id: "call_1",
+            name: "read",
+            state: {
+              status: "completed",
+              input: { path: "a.ts" },
+              content: [{ type: "text", text: "SECRET_TOOL_OUTPUT" }],
+            },
+            time: { created: t0 + 1, ran: t0 + 1, completed: t0 + 2 },
+          },
+        ],
+        time: { created: t0 + 1, completed: t0 + 2 },
+      })
+      yield* insertMsg(db, childID, 3, mid("ci1"), "idle", { outcome: "succeeded", time: { created: t0 + 3 } })
+      const childUsage = yield* SessionContextUsage.get({ sessionID: childID }).pipe(
+        Effect.provide(mockPruneFlags),
+      )
+      expect(childUsage.window.measured).toBeGreaterThanOrEqual(9000)
+      expect(childUsage.steps.length).toBeGreaterThan(0)
+    }),
   )
 })
