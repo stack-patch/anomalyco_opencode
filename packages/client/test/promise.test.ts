@@ -72,6 +72,7 @@ test("exposes every standard HTTP API group", () => {
     "space",
     "migration",
     "usage",
+    "localModel",
     "flag",
     "config",
   ])
