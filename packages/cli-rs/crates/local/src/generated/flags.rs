@@ -21,6 +21,7 @@ pub const FLAGS: &[&str] = &[
     "browser_stream_tunnel",
     "rich_media",
     "mcp_apps",
+    "vercel_signin",
     "sidebar_multi_select",
     "side_threads",
     "remote_gui_plugins",
