@@ -942,5 +942,6 @@
   "rune.panel.toggle": "Toggle side panel",
   "rune.panel.chatOnly": "Chat only",
   "rune.panel.split": "Split view",
-  "rune.panel.full": "Full panel"
+  "rune.panel.full": "Full panel",
+  "rune.tray.quit": "Quit and stop server"
 }
