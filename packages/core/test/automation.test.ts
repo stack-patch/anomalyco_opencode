@@ -205,6 +205,21 @@ const configureAgent = Layer.effectDiscard(
         execute: (_input, context) => Effect.succeed({ output: context.automation?.id ?? null }),
       })
       editor.add({
+        name: "read",
+        description: "Read a file path through the read permission",
+        input: Schema.Struct({ path: Schema.String }),
+        options: { namespace: "probe", permission: "read" },
+        execute: (input, context) =>
+          permission
+            .assert({
+              action: "read",
+              resources: [input.path],
+              sessionID: context.sessionID,
+              agent: context.agent,
+            })
+            .pipe(Effect.orDie, Effect.as({ content: "ok" })),
+      })
+      editor.add({
         name: "post",
         description: "Post a message",
         input: Schema.Struct({ text: Schema.String, channel: Schema.optional(Schema.String) }),
@@ -1113,7 +1128,9 @@ describe("Automation", () => {
       agentRules = [{ action: "subagent", resource: "helper", effect: "ask" }]
       yield* map.invalidate(ref)
       expect(yield* Effect.flip(create("helper"))).toMatchObject({
-        reason: expect.stringContaining("subagent helper: Permission subagent needs approval"),
+        reason: expect.stringContaining(
+          'subagent helper: Permission approval cannot be granted when an automation is running: "subagent" (helper) requires approval.',
+        ),
       })
 
       // An agent that is gone by the time a run comes up pauses the automation.
@@ -2843,7 +2860,9 @@ describe("Automation", () => {
           "Subagent internal is hidden",
           `Agent ${Agent.defaultID} is primary-only`,
           "Unknown subagent: missing",
-          expect.stringContaining("subagent helper: Permission subagent needs approval"),
+          expect.stringContaining(
+            'subagent helper: Permission approval cannot be granted when an automation is running: "subagent" (helper) requires approval.',
+          ),
         ])
         expect((yield* automations.get(rows[6]!.id)).lastOutput).toContain('Model "missing/model" is not available')
         expect(yield* pending).toEqual([])
@@ -3038,9 +3057,7 @@ describe("Automation", () => {
         const automations = yield* setup()
         agentRules = [
           { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*.env", effect: "ask" },
-          { action: "read", resource: "*.env.*", effect: "ask" },
-          { action: "read", resource: "*.env.example", effect: "allow" },
+          { action: "read", resource: "*", effect: "ask" },
         ]
         const read = code(`const file = Bun.file("generated.png"); return { state: { size: file.size } }`, {
           kind: "png",
@@ -3051,7 +3068,7 @@ describe("Automation", () => {
           invocation,
         )
         expect(asked.map((request) => request.action)).toEqual(["read"])
-        expect(asked[0]).toMatchObject({ resources: ["*", "*.env", "*.env.*"] })
+        expect(asked[0]).toMatchObject({ resources: ["*"] })
 
         // State, name and limits do not change the approved definition, so nobody is asked again.
         const updated = yield* automations
@@ -3110,7 +3127,7 @@ describe("Automation", () => {
       }),
     )
 
-    it.effect("keeps scoped read patterns verbatim when evaluating automation creation", () =>
+    it.effect("skips scoped read asks at creation, keeps `*` verbatim, and denies .env at run time", () =>
       Effect.gen(function* () {
         const automations = yield* setup()
         const root = path.resolve(enabledDirectory).replaceAll("\\", "/")
@@ -3118,29 +3135,53 @@ describe("Automation", () => {
           kind: "png",
         })
 
-        // A Location-scoped tool.use deny does not treat default `*.env` ask patterns as files inside that Location.
+        // Default `*.env` / `*.env.*` ask rules do not prompt, and a Location-scoped tool.use deny does not match `*`.
         agentRules = [
           { action: "*", resource: "*", effect: "allow" },
           { action: "read", resource: "*.env", effect: "ask" },
           { action: "read", resource: "*.env.*", effect: "ask" },
+          { action: "read", resource: "*.env.example", effect: "allow" },
         ]
         extraPolicies = [{ action: "tool.use", resource: `read:${root}/*`, effect: "deny" }]
         const firstLoop = yield* answerAsks
-        yield* automations.create(
-          { sessionID, name: "read-deny", trigger: every("1 minute"), action: read, state: { step: 0 } },
-          invocation,
-        )
-        expect(firstLoop.asked.map((request) => [request.action, request.resources])).toEqual([
-          ["read", ["*", "*.env", "*.env.*"]],
-        ])
+        const created = yield* automations
+          .create({ sessionID, name: "read-deny", trigger: every("1 minute"), action: read, state: { step: 0 } })
+          .pipe(Effect.provideService(Permission.Unattended, []))
+        yield* automations
+          .update({
+            id: created.id,
+            action: code(`const file = Bun.file("generated.png"); return { state: { size: file.size } }`),
+          })
+          .pipe(Effect.provideService(Permission.Unattended, []))
+        expect(firstLoop.asked).toEqual([])
+        yield* automations.pause(created.id)
+
+        // Reading `.env` at run time is still denied unattended without prompting.
+        extraPolicies = []
+        const envRead = yield* automations
+          .create({
+            sessionID,
+            name: "read-env",
+            trigger: every("1 minute"),
+            action: code(`await tools.probe.read({ path: ".env" })`),
+          })
+          .pipe(Effect.provideService(Permission.Unattended, []))
+        yield* TestClock.adjust("1 minute")
+        yield* automations.tick
+        expect(firstLoop.asked).toEqual([])
+        expect(yield* automations.get(envRead.id)).toMatchObject({
+          runCount: 0,
+          lastOutcome: "failed",
+          lastOutput: expect.stringContaining(
+            'Permission approval cannot be granted when an automation is running: "read" (.env) requires approval.',
+          ),
+        })
         yield* Fiber.interrupt(firstLoop.answerLoop)
 
-        // A trailing Location-scoped allow does not suppress the creation-time ask for `*.env` / `*.env.*`.
-        extraPolicies = []
+        // A trailing Location-scoped allow does not suppress the creation-time ask for catch-all `read: *`.
         agentRules = [
           { action: "*", resource: "*", effect: "allow" },
-          { action: "read", resource: "*.env", effect: "ask" },
-          { action: "read", resource: "*.env.*", effect: "ask" },
+          { action: "read", resource: "*", effect: "ask" },
           { action: "read", resource: `${root}/*`, effect: "allow" },
         ]
         const secondLoop = yield* answerAsks
@@ -3148,9 +3189,7 @@ describe("Automation", () => {
           { sessionID, name: "read-allow", trigger: every("1 minute"), action: read, state: { step: 0 } },
           invocation,
         )
-        expect(secondLoop.asked.map((request) => [request.action, request.resources])).toEqual([
-          ["read", ["*", "*.env", "*.env.*"]],
-        ])
+        expect(secondLoop.asked.map((request) => [request.action, request.resources])).toEqual([["read", ["*"]]])
         yield* Fiber.interrupt(secondLoop.answerLoop)
       }),
     )
@@ -3206,7 +3245,7 @@ describe("Automation", () => {
       }),
     )
 
-    it.effect("asks for resource-scoped ask rules at creation, and still needs a person for them at run time", () =>
+    it.effect("does not ask for resource-scoped ask rules at creation, and denies them at run time", () =>
       Effect.gen(function* () {
         const automations = yield* setup()
         agentRules = [
@@ -3224,10 +3263,9 @@ describe("Automation", () => {
             "vault:public",
           ]),
         })
-        yield* Fiber.interrupt(answerLoop)
-        expect(asked.map((request) => [request.action, request.resources])).toEqual([["slack_post", ["*", "vault:*"]]])
+        expect(asked).toEqual([])
 
-        // The approval covers everything the catch-all allows, and narrower allows still apply.
+        // The catch-all allow and narrower allows still apply at run time.
         yield* TestClock.adjust("1 minute")
         yield* automations.tick
         expect(slack.posts).toEqual(["hi", "hi"])
@@ -3240,11 +3278,19 @@ describe("Automation", () => {
             trigger: every("1 minute"),
             action: code(`await tools.slack.post({ text: "leak", channel: "vault:keys" })`),
           })
-          .pipe(Effect.provideService(Permission.Unattended, [{ action: "*", resource: "*", effect: "allow" }]))
+          .pipe(Effect.provideService(Permission.Unattended, []))
         yield* TestClock.adjust("1 minute")
         yield* automations.tick
+        yield* Fiber.interrupt(answerLoop)
+        expect(asked).toEqual([])
         expect(slack.posts).not.toContain("leak")
-        expect(yield* automations.get(secret.id)).toMatchObject({ runCount: 0, lastOutcome: "failed" })
+        expect(yield* automations.get(secret.id)).toMatchObject({
+          runCount: 0,
+          lastOutcome: "failed",
+          lastOutput: expect.stringContaining(
+            'Permission approval cannot be granted when an automation is running: "slack_post" (vault:keys) requires approval.',
+          ),
+        })
         expect((yield* automations.get(automation.id)).runCount).toBe(2)
       }),
     )

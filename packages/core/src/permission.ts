@@ -364,14 +364,18 @@ const layer = Layer.effect(
         effect,
       })
       const unattended = yield* Unattended
+      const denyUnattended = () => {
+        const target = input.resources.length > 0 ? ` (${input.resources.join(", ")})` : ""
+        return {
+          effect: "deny" as const,
+          message: `Permission approval cannot be granted when an automation is running: "${input.action}"${target} requires approval.`,
+          policy: effective,
+        }
+      }
       if (event.effect !== "deny" && policy?.effect === "ask") {
         if (unattended === undefined)
           return { effect: "ask" as const, message: event.message, policy: effective, required: true, aliases }
-        return {
-          effect: "deny" as const,
-          message: `Permission ${input.action} needs approval, and nobody is present to give it`,
-          policy: effective,
-        }
+        return denyUnattended()
       }
       const save = saveDenied ? undefined : input.save
       if (event.effect !== "ask" || unattended === undefined)
@@ -385,11 +389,7 @@ const layer = Layer.effect(
         PermissionPolicy.evaluateAll(settled, input.action, input.resources, evaluationOptions) === "allow"
       )
         return { effect: "allow" as const, policy: effective }
-      return {
-        effect: "deny" as const,
-        message: `Permission ${input.action} needs approval, and nobody is present to give it`,
-        policy: effective,
-      }
+      return denyUnattended()
     })
 
     const blocked = (
