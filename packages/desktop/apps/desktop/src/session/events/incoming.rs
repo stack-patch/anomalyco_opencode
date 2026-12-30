@@ -350,6 +350,7 @@ pub(crate) fn reply(s: &mut App, m: Incoming, tx: &mut Tx) -> bool {
                         || old.outcome_str() != info.outcome_str()
                         || old.archived() != info.archived()
                         || old.browser != info.browser
+                        || old.closed != info.closed
                         || old.model != info.model
                         || old.agent != info.agent;
                     let cost_changed = old.cost.to_bits() != info.cost.to_bits();
