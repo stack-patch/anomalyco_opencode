@@ -963,5 +963,12 @@
   "rune.panel.toggle": "Toggle side panel",
   "rune.panel.chatOnly": "Chat only",
   "rune.panel.split": "Split view",
-  "rune.panel.full": "Full panel"
+  "rune.panel.full": "Full panel",
+  "rune.command.session.retry": "Retry failed turn",
+  "rune.command.session.retry.description": "Retry the last failed turn without sending a new message",
+  "rune.retry.retrying": "Retrying…",
+  "rune.retry.busy": "Wait for the current turn to finish before retrying.",
+  "rune.retry.reverted": "Clear or finish the staged undo before retrying.",
+  "rune.retry.nothingToRetry": "No failed turn to retry.",
+  "rune.retry.failed": "Couldn't retry turn"
 }

@@ -24,6 +24,7 @@ pub const FLAGS: &[&str] = &[
     "sidebar_multi_select",
     "side_threads",
     "remote_gui_plugins",
+    "session_retry",
 ];
 
 /// Flags only their own name turns on: `all`, `all_flags` and the build default leave them off.

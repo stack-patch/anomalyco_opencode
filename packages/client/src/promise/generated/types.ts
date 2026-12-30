@@ -3173,6 +3173,7 @@ export type ConfigEntry =
           sidebar_multi_select?: boolean
           side_threads?: boolean
           remote_gui_plugins?: boolean
+          session_retry?: boolean
           video_generate?:
             | boolean
             | { model?: ConfigModelShort | { providerID: string; model: string; variant?: string }; duration?: number }
@@ -4650,6 +4651,10 @@ export type ExperimentalSessionSkillOutput = void
 export type ExperimentalSessionWaitInput = { readonly sessionID: string }
 
 export type ExperimentalSessionWaitOutput = void
+
+export type ExperimentalSessionRetryInput = { readonly sessionID: string }
+
+export type ExperimentalSessionRetryOutput = void
 
 export type ExperimentalSessionContextUsageInput = {
   readonly sessionID: string
