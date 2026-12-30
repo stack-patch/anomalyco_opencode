@@ -1,7 +1,7 @@
 export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai/effect"
-import { and, desc, eq, inArray, sql } from "drizzle-orm"
+import { and, desc, eq, gt, inArray, lt, sql } from "drizzle-orm"
 import { Cause, Effect, Exit, FiberMap, Layer } from "effect"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
@@ -38,6 +38,7 @@ import { aiClient } from "../../effect/app-node-platform.js"
 import { StepFailedError } from "../error.js"
 import { SessionRunnerRetry } from "./retry.js"
 import { SessionStep } from "./step.js"
+import { Permission } from "../../permission.js"
 import { PersistentPty } from "../../persistent-pty/index.js"
 import { ToolOutput } from "../../tool-output.js"
 import { Plugin } from "../../plugin.js"
@@ -250,7 +251,7 @@ const layer = Layer.effect(
                       onlyIfMissing: true,
                     })
                   if (promoted > 0) step = 1
-                  return { _tag: "Ready" as const, context: loaded }
+                  return { _tag: "Ready" as const, context: loaded, promoted }
                 }),
               )
               if (ready) return ready
@@ -259,11 +260,13 @@ const layer = Layer.effect(
         ),
       )
 
+      let unattended: boolean | undefined
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag !== "Ready") return next
         hooked = false
-        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason)
+        unattended = yield* resolveUnattended(sessionID, at._tag === "Continue", unattended, next.promoted)
+        const continuing = yield* runStep(next.context, step, unattended, input.interruption, input.stopReason)
         step++
         at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
         entering = false
@@ -309,10 +312,106 @@ const layer = Layer.effect(
       return loaded
     })
 
+    const latestSeq = (sessionID: SessionSchema.ID, type: "user" | "assistant") =>
+      db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(and(eq(SessionMessageTable.session_id, sessionID), eq(SessionMessageTable.type, type)))
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((row) => row?.seq),
+        )
+
+    const latestAutomationAfter = (sessionID: SessionSchema.ID, after: number | undefined) =>
+      db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            eq(SessionMessageTable.type, "synthetic"),
+            sql`json_extract(${SessionMessageTable.data}, '$.metadata.source') = 'automation'`,
+            after === undefined ? undefined : gt(SessionMessageTable.seq, after),
+          ),
+        )
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(1)
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((row) => row?.seq),
+        )
+
+    // Tracks whether the active turn was triggered by an automation prompt without adding durable events.
+    // Fresh turns only inspect input after the last assistant row, so any prior turn ending (stop, abort,
+    // provider failure, output-limit, or empty-response cap) stops being unattended.
+    const resolveUnattended = Effect.fnUntraced(function* (
+      sessionID: SessionSchema.ID,
+      continuing: boolean,
+      current: boolean | undefined,
+      promoted: number,
+    ) {
+      if (!continuing) {
+        const assistant = yield* latestSeq(sessionID, "assistant")
+        const user = yield* latestSeq(sessionID, "user")
+        if (user !== undefined && (assistant === undefined || user > assistant)) return false
+        return (yield* latestAutomationAfter(sessionID, assistant)) !== undefined
+      }
+      if (current === false) return false
+      if (current === true) {
+        if (promoted === 0) return true
+        const assistant = yield* latestSeq(sessionID, "assistant")
+        const user = yield* latestSeq(sessionID, "user")
+        return user === undefined || (assistant !== undefined && user < assistant)
+      }
+      // Entering mid-turn (restart recovery, reload, or move): recover from durable history.
+      const user = yield* latestSeq(sessionID, "user")
+      const automation = yield* latestAutomationAfter(sessionID, user)
+      if (automation === undefined) return false
+      if (user !== undefined) {
+        const endedBefore = yield* db
+          .select({ seq: SessionMessageTable.seq })
+          .from(SessionMessageTable)
+          .where(
+            and(
+              eq(SessionMessageTable.session_id, sessionID),
+              eq(SessionMessageTable.type, "assistant"),
+              gt(SessionMessageTable.seq, user),
+              lt(SessionMessageTable.seq, automation),
+              sql`(json_extract(${SessionMessageTable.data}, '$.finish') in ('stop', 'content-filter', 'error', 'unknown') or json_extract(${SessionMessageTable.data}, '$.error') is not null)`,
+            ),
+          )
+          .limit(1)
+          .get()
+          .pipe(Effect.orDie)
+        if (!endedBefore) return false
+      }
+      // Aborted steps (error.type = 'aborted' without finish) stay unattended across restart recovery and reloads.
+      const endedAfter = yield* db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            eq(SessionMessageTable.type, "assistant"),
+            gt(SessionMessageTable.seq, automation),
+            sql`(json_extract(${SessionMessageTable.data}, '$.finish') in ('stop', 'content-filter', 'error', 'unknown') or (json_extract(${SessionMessageTable.data}, '$.error') is not null and json_extract(${SessionMessageTable.data}, '$.error.type') != 'aborted'))`,
+          ),
+        )
+        .limit(1)
+        .get()
+        .pipe(Effect.orDie)
+      return endedAfter === undefined
+    })
+
     /** Owns logical Step policy; each attempt owns its streaming, tools, and durable settlement. */
     const runStep = Effect.fn("SessionRunner.runStep")(function* (
       first: SessionContext.Loaded,
       step: number,
+      unattended: boolean,
       interruption: DrainInput["interruption"],
       stopReason: DrainInput["stopReason"],
     ) {
@@ -455,7 +554,9 @@ const layer = Layer.effect(
               return true
             }),
           })
-          .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, activeCwd))
+          .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, activeCwd), (effect) =>
+            unattended ? Effect.provideService(effect, Permission.Unattended, []) : effect,
+          )
         retryAttempt = undefined
         const completed = yield* SessionStep.Outcome.$match(outcome, {
           Completed: Effect.fnUntraced(function* (outcome) {
