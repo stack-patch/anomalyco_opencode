@@ -548,29 +548,33 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
   ).pipe(Effect.catch((error) => (error instanceof Instructions.InitializationBlocked ? error : Effect.die(error))))
 })
 
+
+const decodeStringArrayJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.String)))
+
 /**
- * The synthetic messages `load(db, sessionID, "latest")` would return, read without the rest of the transcript. Under
- * that boundary every row from the latest completed compaction on is kept, and synthetic rows carry no media.
+ * Previously injected instruction file paths recorded on synthetic messages since the latest completed compaction,
+ * read directly via JSON extraction without loading or decoding full synthetic message bodies.
  */
-export const synthetics = Effect.fn("SessionHistory.synthetics")(function* (
+export const injectedInstructionPaths = Effect.fn("SessionHistory.injectedInstructionPaths")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
 ) {
   const compaction = yield* latestCompaction(db, sessionID, "latest")
   const rows = yield* db
-    .select()
+    .select({ paths: sql<string>`json_extract(${SessionMessageTable.data}, '$.metadata.instruction.paths')` })
     .from(SessionMessageTable)
     .where(
       and(
         eq(SessionMessageTable.session_id, sessionID),
         eq(SessionMessageTable.type, "synthetic"),
         compaction ? gte(SessionMessageTable.seq, compaction.seq) : undefined,
+        sql`json_type(${SessionMessageTable.data}, '$.metadata.instruction.paths') = 'array'`,
       ),
     )
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  return yield* Effect.forEach(rows, decodeMessageRow, { concurrency: 1 })
+  return rows.flatMap((row) => Option.getOrUndefined(decodeStringArrayJson(row.paths)) ?? [])
 })
 
 /**
