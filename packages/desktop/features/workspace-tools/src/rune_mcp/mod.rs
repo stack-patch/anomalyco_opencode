@@ -11,6 +11,7 @@
 //! `tools/call` is routed by `_meta["ai.opencode/sessionID"]` (and its parent chain) to the
 //! window and session tab showing it.
 
+mod instructions;
 mod parents;
 mod router;
 mod sync;
@@ -48,8 +49,6 @@ pub const REMOTE_HOST_CONTROL_MCP_ERROR: &str =
     "Local host settings and knobs MCP tools are refused on remote servers.";
 pub const RPC_ATTACHED_BROWSER_MCP_ERROR: &str =
     "This session is attached to the built-in experimental.browser tools; local browser_* MCP tools are refused.";
-/// Sent in `initialize.result.instructions` for the attached `rune` client MCP server.
-pub const MCP_INSTRUCTIONS: &str = "OpenCode (Rune) UI tools for sessions open in OpenCode (Rune).";
 
 /// Whether an MCP tool name belongs to the legacy local `browser_*` / `browser_cdp` tool family.
 pub fn is_browser_tool(name: &str) -> bool {
@@ -602,7 +601,7 @@ impl RuneMcpHub {
 
             let suppress = suppress_for(&key.0);
             let mut opts =
-                ClientMcpOptions::new(MCP_NAME, dir, inner.catalog.get(suppress)).with_instructions(MCP_INSTRUCTIONS);
+                ClientMcpOptions::new(MCP_NAME, dir, inner.catalog.get(suppress)).with_instructions(instructions::mcp_instructions());
             let fast_local = srv.is_local() && inner.reconnect_min == RECONNECT_MIN && inner.reconnect_max == RECONNECT_MAX;
             opts.reconnect_min = if fast_local { Duration::from_millis(150) } else { inner.reconnect_min };
             opts.reconnect_max = if fast_local { Duration::from_secs(2) } else { inner.reconnect_max };
