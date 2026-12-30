@@ -90,6 +90,8 @@ export const Plugin = {
                   limit,
                 }),
               )
+              if (result.items.length === 0)
+                yield* ToolSearch.assertReadable(target.environment.files, root, type, searchPath)
               return {
                 entries: result.items.map((entry) =>
                   FileSystem.Entry.make({
