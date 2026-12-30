@@ -1,6 +1,9 @@
 import { describe, expect } from "bun:test"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { Money } from "@opencode/schema/money"
 import { Agent } from "@opencode/core/agent"
 import { CodeModeApi } from "@opencode/core/codemode/api"
+import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Environment } from "@opencode/core/environment/index"
 import { FileMutation } from "@opencode/core/file-mutation"
@@ -19,10 +22,15 @@ import { ReferenceInstructions } from "@opencode/core/reference/instructions"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionContext } from "@opencode/core/session/context"
+import { SessionMessage } from "@opencode/core/session/message"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
+import { InstructionStateTable, SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
+import { languageModel } from "../../ai/test/lib/model"
 import { SkillInstructions } from "@opencode/core/skill/instructions"
 import { Workspace } from "@opencode/core/workspace"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Effect, Layer } from "effect"
+import { eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
 import { toolIdentity } from "./lib/tool"
 import { PluginTestLayer } from "./plugin/fixture"
@@ -35,6 +43,27 @@ const emptyInstructions = () => Effect.succeed(Instructions.empty)
 /** What a real server's CodeModeApi returns; the sandbox must never reach it. */
 const api = Layer.succeed(CodeModeApi.Service, {
   fetch: () => Effect.succeed(new Response("api-ok")),
+})
+
+const testModel = languageModel({
+  id: "context-model",
+  provider: "test",
+  api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+})
+const resolvedModel = SessionRunnerModel.resolved(testModel, {
+  capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+  cost: [
+    {
+      input: Money.USDPerMillionTokens.make(1),
+      output: Money.USDPerMillionTokens.make(2),
+      cache: { read: Money.USDPerMillionTokens.make(0.1), write: Money.USDPerMillionTokens.make(0.5) },
+    },
+  ],
+  limit: { context: 200_000, output: 32_000 },
+})
+const runnerModel = Layer.mock(SessionRunnerModel.Service)({
+  select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
+  resolve: () => Effect.succeed(resolvedModel),
 })
 
 const makeLayer = (sandbox: boolean) =>
@@ -54,6 +83,7 @@ const makeLayer = (sandbox: boolean) =>
           ]
         : []),
       CodeModeApi.node.replace(api),
+      SessionRunnerModel.node.replace(runnerModel),
       Flag.node.replace(Flag.testLayer([], { app: { channel: "local" } })),
       Mcp.node.replace(
         Layer.mock(Mcp.Service, {
@@ -115,6 +145,112 @@ describe("SessionContext Code Mode API", () => {
       expect(
         yield* run(sandboxRef, 'try { await fetch("opencode:///api/info") } catch (error) { return error.message }'),
       ).toContain("opencode:// URLs are unavailable in this environment.")
+    }),
+  )
+})
+
+describe("SessionContext completed-turn pruning", () => {
+  local.effect("drops completed-turn work from loaded model context for opted-in root sessions", () =>
+    Effect.gen(function* () {
+      const agents = yield* Agent.Service
+      const sessions = yield* Session.Service
+      const context = yield* SessionContext.Service
+      const { db } = yield* Database.Service
+      yield* agents.transform((editor) => editor.update(Agent.defaultID, (agent) => void (agent.mode = "primary")))
+      const modelRef = Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("context-model") })
+      const session = yield* sessions.create({
+        location: localRef,
+        model: modelRef,
+      })
+      yield* db
+        .update(SessionTable)
+        .set({ metadata: { pruneCompletedTurns: true } })
+        .where(eq(SessionTable.id, session.id))
+        .run()
+        .pipe(Effect.orDie)
+      yield* db
+        .insert(InstructionStateTable)
+        .values({
+          session_id: session.id,
+          epoch_start: 1,
+          through_seq: 0,
+          initial_values: {},
+          current_values: {},
+        })
+        .run()
+        .pipe(Effect.orDie)
+      const t0 = 1_700_000_000_000
+      const insert = (
+        seq: number,
+        id: string,
+        type: (typeof SessionMessageTable.$inferInsert)["type"],
+        data: unknown,
+      ) =>
+        db
+          .insert(SessionMessageTable)
+          .values({
+            id: SessionMessage.ID.make(id),
+            session_id: session.id,
+            seq,
+            type,
+            data: data as (typeof SessionMessageTable.$inferInsert)["data"],
+          })
+          .run()
+          .pipe(Effect.orDie)
+      yield* insert(1, "msg_u1", "user", {
+        text: "do it",
+        files: [],
+        agents: [],
+        skills: [],
+        time: { created: t0 },
+      })
+      yield* insert(2, "msg_a1", "assistant", {
+        agent: Agent.defaultID,
+        model: modelRef,
+        content: [
+          { type: "reasoning", text: "SECRET_THINKING" },
+          { type: "text", text: "intermediate narration" },
+          {
+            type: "tool",
+            id: "call_1",
+            name: "read",
+            state: {
+              status: "completed",
+              input: { path: "a.ts" },
+              content: [{ type: "text", text: "SECRET_TOOL_OUTPUT" }],
+            },
+            time: { created: t0 + 1, ran: t0 + 1, completed: t0 + 2 },
+          },
+        ],
+        time: { created: t0 + 1, completed: t0 + 2 },
+      })
+      yield* insert(3, "msg_a2", "assistant", {
+        agent: Agent.defaultID,
+        model: modelRef,
+        content: [{ type: "text", text: "Final answer." }],
+        time: { created: t0 + 3, completed: t0 + 4 },
+      })
+      yield* insert(4, "msg_i1", "idle", { outcome: "succeeded", time: { created: t0 + 5 } })
+
+      const selected = yield* context.select(session.id)
+      const loaded = yield* context.load(selected)
+      const assistant = loaded.messages.filter((message) => message.type === "assistant")
+      expect(assistant).toHaveLength(1)
+      expect(assistant[0]!.content.filter((part) => part.type === "text").map((part) => part.text)).toEqual([
+        "Final answer.",
+      ])
+      expect(assistant[0]!.tokens).toBeUndefined()
+      expect(loaded.messages.map((message) => message.type)).toEqual(["user", "assistant", "idle"])
+
+      // Without the opt-in metadata the full transcript stays in context.
+      yield* db
+        .update(SessionTable)
+        .set({ metadata: {} })
+        .where(eq(SessionTable.id, session.id))
+        .run()
+        .pipe(Effect.orDie)
+      const raw = yield* context.load(yield* context.select(session.id))
+      expect(raw.messages.filter((message) => message.type === "assistant")).toHaveLength(2)
     }),
   )
 })

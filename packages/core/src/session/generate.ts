@@ -2,9 +2,10 @@ export * as SessionGenerate from "./generate.js"
 
 import type { FileSystem } from "../filesystem.js"
 import { AI, AIError, Message } from "@opencode/ai/effect"
-import { Effect } from "effect"
+import { Effect, Option } from "effect"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
+import { Flag } from "../flag.js"
 import { Instance } from "../instance/service.js"
 import { Plugin } from "../plugin/service.js"
 import type { Instructions } from "../instructions/index.js"
@@ -17,6 +18,7 @@ import { canInline, userContent } from "./runner/to-llm-message.js"
 import { type AgentNotFoundError, AttachmentError, type SkillNotFoundError } from "./error.js"
 import { SessionCompaction } from "./compaction.js"
 import { SessionHistory } from "./history.js"
+import { SessionCompletedTurns } from "./completed-turns.js"
 import { SessionModelRequest } from "./model-request.js"
 import { ModelRetry } from "../model-retry.js"
 import type { SessionRunnerModel } from "./runner/model.js"
@@ -76,7 +78,17 @@ export const generate = Effect.fn("SessionGenerate.generate")(function* (input: 
     const selection = yield* context.select(input.session.id)
     const session = selection.session
     const model = yield* context.resolveModel(session, { kind: "generate", agent: selection.agent.id })
-    const history = yield* SessionHistory.preview(database.db, session.id, selection.instructions, model)
+    const preview = yield* SessionHistory.preview(database.db, session.id, selection.instructions, model)
+    const flags = Option.getOrUndefined(yield* Effect.serviceOption(Flag.Service))
+    const history = {
+      ...preview,
+      messages: SessionCompletedTurns.prune(
+        preview.messages,
+        SessionCompletedTurns.enabled(session.parentID, session.metadata) &&
+          flags !== undefined &&
+          (yield* flags.enabled("prune_completed_turns")),
+      ),
+    }
     const attachmentPaths = yield* context.attachmentPaths(history.messages)
     const transcript = SessionModelRequest.baseTranscript({
       agent: selection.agent.info,

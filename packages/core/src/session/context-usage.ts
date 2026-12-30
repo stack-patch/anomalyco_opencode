@@ -13,6 +13,7 @@ import { Effect, Option, Schema } from "effect"
 import { CodeModeCatalog } from "../codemode/catalog.js"
 import { CodeModeInstructions } from "../codemode/instructions.js"
 import { Config } from "../config.js"
+import { Flag } from "../flag.js"
 import { DatabaseBatch } from "../database/batch.js"
 import { Database } from "../database/database.js"
 import { Instructions } from "../instructions/index.js"
@@ -36,6 +37,7 @@ import { SessionContext } from "./context.js"
 import { SessionErrors } from "./error.js"
 import { SessionHistory } from "./history.js"
 import { SessionMessage } from "./message.js"
+import { SessionCompletedTurns } from "./completed-turns.js"
 import { toLLMMessages } from "./runner/to-llm-message.js"
 import type { SessionSchema } from "./schema.js"
 import type { BlobStore } from "../blob-store.js"
@@ -795,6 +797,8 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
     .select({
       directory: SessionTable.directory,
       workspaceID: SessionTable.workspace_id,
+      parentID: SessionTable.parent_id,
+      metadata: SessionTable.metadata,
       model: SessionTable.model,
       epochStart: InstructionStateTable.epoch_start,
       initialValues: InstructionStateTable.initial_values,
@@ -888,13 +892,20 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
       !(e.message.type === "system" && e.message.metadata?.notice === "instructions" && e.seq < epochStart) &&
       canReplay(e.message),
   )
+  const flags = Option.getOrUndefined(yield* Effect.serviceOption(Flag.Service))
+  const pruned = SessionCompletedTurns.pruneEntries(
+    visible,
+    SessionCompletedTurns.enabled(header.parentID, header.metadata) &&
+      flags !== undefined &&
+      (yield* flags.enabled("prune_completed_turns")),
+  )
 
   const [rawValues, toolBlobs] = yield* Effect.all(
     [
       loadInstructionBlobs(db, header.initialValues),
       loadToolBlobMeta(
         db,
-        visible.map((e) => e.message),
+        pruned.map((e) => e.message),
       ),
     ],
     { concurrency: "unbounded" },
@@ -908,7 +919,7 @@ const loadAndPrepare = Effect.fnUntraced(function* (sessionID: SessionSchema.ID,
     includeText,
     paths,
   )
-  const items = projectMessages(visible, model ?? FALLBACK_MODEL, toolBlobs, paths)
+  const items = projectMessages(pruned, model ?? FALLBACK_MODEL, toolBlobs, paths)
   const lastStep = items.findLast((e): e is StepEvent => e.kind === "step")
   return {
     sessionID,

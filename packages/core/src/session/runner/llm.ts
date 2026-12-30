@@ -21,6 +21,7 @@ import { SessionInbox } from "../inbox.js"
 import { SessionBackground } from "../background.js"
 import { Job } from "../../job.js"
 import { SessionHistory } from "../history.js"
+import { SessionCompletedTurns } from "../completed-turns.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionModelTransport } from "../model-transport.js"
 import { SessionMessage } from "../message.js"
@@ -172,7 +173,15 @@ const layer = Layer.effect(
                       agent: selected.agent.id,
                     })
                     // Preview updates without admitting them after the already-delivered compaction marker.
-                    const history = yield* SessionHistory.preview(db, sessionID, selected.instructions, model)
+                    const preview = yield* SessionHistory.preview(db, sessionID, selected.instructions, model)
+                    const history = {
+                      ...preview,
+                      messages: SessionCompletedTurns.prune(
+                        preview.messages,
+                        SessionCompletedTurns.enabled(selected.session.parentID, selected.session.metadata) &&
+                          (yield* flags.enabled("prune_completed_turns")),
+                      ),
+                    }
                     const result = yield* compaction.compact({
                       reason: "manual",
                       inputID,
@@ -459,10 +468,16 @@ const layer = Layer.effect(
         const completed = yield* SessionStep.Outcome.$match(outcome, {
           Completed: Effect.fnUntraced(function* (outcome) {
             // The Session is about to go idle, which leaves the background summary time to finish.
-            if (!outcome.needsContinuation)
+            if (!outcome.needsContinuation) {
+              const prune =
+                SessionCompletedTurns.enabled(loaded.session.parentID, loaded.session.metadata) &&
+                (yield* flags.enabled("prune_completed_turns"))
               yield* compaction.precompute(
-                store.context(sessionID).pipe(Effect.map((messages) => ({ ...loaded, messages }))),
+                store
+                  .context(sessionID)
+                  .pipe(Effect.map((messages) => ({ ...loaded, messages: SessionCompletedTurns.prune(messages, prune) }))),
               )
+            }
             return outcome.needsContinuation
           }),
           Reloaded: Effect.fn("SessionRunner.continueReload")(function* () {
