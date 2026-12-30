@@ -34,6 +34,7 @@ import inboxWakeOnRestartMigration from "@opencode/core/database/migration/20261
 import sessionDoorbellMigration from "@opencode/core/database/migration/20261218030000_session_doorbell"
 import automationTimeout from "@opencode/core/database/migration/20261210063519_automation_timeout"
 import sessionAssetMigration from "@opencode/core/database/migration/20261211112203_session_asset"
+import rehomeAutomationsMigration from "@opencode/core/database/migration/20261230141255_rehome_stranded_automations"
 import clearEnvSecretMigration from "@opencode/core/database/migration/20261220221803_clear_env_secret"
 import { Global } from "@opencode/util/global"
 
@@ -957,6 +958,72 @@ describe("DatabaseMigration", () => {
         ])
         expect(yield* db.all(sql`SELECT * FROM session_v2`)).toEqual([{ id: "session" }])
         expect(yield* db.all(sql`SELECT * FROM blob_v2`)).toEqual([{ id: "blob" }])
+      }),
+    )
+  })
+
+  test("moves automations left behind when their directory got a new project", async () => {
+    const projects = {
+      plain: "/work/repo",
+      git: "/work/repo",
+      other: "/elsewhere",
+      global: "/",
+      win_plain: "e:/newprojects/proj/sub",
+      win_git: "E:/NewProjects/proj",
+    }
+    // Each project has a session with its ID; "remote" is a workspace session of the git project.
+    const cases = [
+      { id: "stranded", from: "plain", session: "git", expected: "git" },
+      { id: "session_moved_elsewhere", from: "plain", session: "other", expected: "plain" },
+      { id: "prompt_to_other_session", from: "plain", session: "plain", target: "git", expected: "git" },
+      { id: "from_global", from: "global", session: "git", expected: "git" },
+      { id: "to_global", from: "plain", session: "global", expected: "plain" },
+      { id: "workspace_session", from: "plain", session: "remote", expected: "plain" },
+      {
+        id: "windows_nested",
+        from: "win_plain",
+        session: "win_git",
+        directory: "E:\\NewProjects\\proj\\sub",
+        expected: "win_git",
+      },
+    ]
+    await run(
+      Effect.gen(function* () {
+        const db = yield* makeDb
+        yield* DatabaseMigration.apply(db)
+        const session = (id: string, projectID: string, directory: string, workspaceID: string | null) =>
+          db.run(
+            sql`INSERT INTO session_v2 (id, project_id, workspace_id, slug, directory, version, time_created, time_updated)
+                VALUES (${id}, ${projectID}, ${workspaceID}, ${id}, ${directory}, 'test', 1, 1)`,
+          )
+        yield* Effect.forEach(Object.entries(projects), ([id, worktree]) =>
+          Effect.gen(function* () {
+            yield* db.run(
+              sql`INSERT INTO project (id, worktree, sandboxes, time_created, time_updated)
+                  VALUES (${id}, ${worktree}, '[]', 1, 1)`,
+            )
+            yield* session(id, id, worktree, null)
+          }),
+        )
+        yield* session("remote", "git", projects.git, "wrk_remote")
+        yield* Effect.forEach(cases, (item) => {
+          const action = {
+            type: "prompt",
+            prompt: "Run",
+            to: item.target ? { session: item.target } : { subagent: "build" },
+          }
+          return db.run(
+            sql`INSERT INTO automation (id, project_id, session_id, directory, name, trigger, tz, action, time_created, time_updated)
+                VALUES (${item.id}, ${item.from}, ${item.session}, ${item.directory ?? "/work/repo"}, ${item.id}, '{"type":"at","at":"2030-01-01T00:00:00Z"}', 'UTC', ${JSON.stringify(action)}, 1, 1)`,
+          )
+        })
+
+        yield* db.run(sql`DELETE FROM migration WHERE id = ${rehomeAutomationsMigration.id}`)
+        yield* DatabaseMigration.applyOnly(db, [rehomeAutomationsMigration])
+
+        expect(yield* db.all(sql`SELECT id, project_id FROM automation ORDER BY rowid`)).toEqual(
+          cases.map((item) => ({ id: item.id, project_id: item.expected })),
+        )
       }),
     )
   })
