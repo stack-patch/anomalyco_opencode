@@ -66,7 +66,7 @@ import { useConnected } from "../use-connected"
 import { useToast } from "../../ui/toast"
 import { createFadeIn } from "../../util/signal"
 import { DialogSkill } from "../dialog-skill"
-import { useConfig, useCursorStyle, useNewDesigns } from "../../config"
+import { useConfig, useCursorStyle, useNewDesigns, useSessionHistoryExperiment } from "../../config"
 import { useRichMedia } from "../../config/flag"
 import { usePromptMove } from "./move"
 import {
@@ -413,7 +413,11 @@ export function Prompt(props: PromptProps) {
     ),
   )
 
-  const history = usePromptHistory(() => ({ ...unwrap(store.prompt), mode: store.mode }))
+  const sessionHistory = useSessionHistoryExperiment()
+  const history = usePromptHistory(
+    () => (sessionHistory() ? props.sessionID : undefined),
+    () => ({ ...unwrap(store.prompt), mode: store.mode }),
+  )
   let disposed = false
   let pasteQueue = Promise.resolve()
 
@@ -1502,7 +1506,7 @@ export function Prompt(props: PromptProps) {
       })
       return true
     }
-    history.append(entry)
+    history.append(target, entry)
     // Files history or the stash kept as local paths are sent as the bytes read now, never as this machine's paths.
     const localServer = terminalEnvironment.localServer === true
     const server = richMedia() ? promptServer(client.url) : undefined
@@ -1734,7 +1738,7 @@ export function Prompt(props: PromptProps) {
       (store.prompt.files?.length ?? 0) > 0 ||
       (store.prompt.agents?.length ?? 0) > 0
     ) {
-      history.append({
+      history.append(props.sessionID, {
         ...store.prompt,
         mode: store.mode,
       })
