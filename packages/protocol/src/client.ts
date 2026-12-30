@@ -117,6 +117,7 @@ export const effectOmitEndpoints = new Set([
   "fs.read",
   "fs.write",
   "media.get",
+  "media.variant",
   "artifacts.view",
   "skill.file",
   "plugin.gui.bundle",
