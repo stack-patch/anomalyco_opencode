@@ -165,7 +165,11 @@ export const baseTranscript = (
       SystemPart.make(
         input.agent.system
           ? input.agent.system
-          : SessionSystemPrompt.make(input.tools.definitions.map((tool) => tool.name)),
+          : SessionSystemPrompt.make([
+              ...input.tools.definitions.map((tool) => tool.name),
+              ...(input.tools.codeModeCatalog?.tools.flatMap((entry) => (entry.type === "tool" ? [entry.name] : [])) ??
+                []),
+            ]),
       ),
       {
         ...SystemPart.make(Instructions.join(input.initial)),
