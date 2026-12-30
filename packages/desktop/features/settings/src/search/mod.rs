@@ -258,7 +258,7 @@ fn build_index(s: &dyn SettingsHost, inputs: &cache::IndexInputs<'_>) -> Vec<Ent
         add(row.page.to_page(), row.key.target, row.title, row.section, row.search_description_key(), meta.keywords);
     }
     for (page, target, title, section, description, keywords) in CUSTOM_ROWS {
-        if *target == "settings-shell" && !selected.availability.can_index() {
+        if matches!(*target, "settings-shell" | "settings-compaction") && !selected.availability.can_index() {
             continue;
         }
         add(page.clone(), target, *title, *section, *description, keywords);
@@ -338,7 +338,7 @@ fn build_index(s: &dyn SettingsHost, inputs: &cache::IndexInputs<'_>) -> Vec<Ent
     }
     append_shortcut_entries(s, &mut out);
     plugin_entries(s, inputs.plugin_search, inputs.resolved_pages, &mut out);
-    for e in out.iter_mut().filter(|e| e.page.per_server() || e.target.as_deref() == Some("settings-shell")) {
+    for e in out.iter_mut().filter(|e| e.page.per_server() || matches!(e.target.as_deref(), Some("settings-shell" | "settings-compaction"))) {
         if multiple {
             e.owner = selected.name.clone();
             e.server = Some(selected.key.clone());
@@ -508,6 +508,7 @@ const CUSTOM_ROWS: &[Row] = &[
     (Page::Appearance, "settings-renderer", key!("rune.renderer.title"), None, Some(key!("rune.renderer.description")), "graphics gpu cpu software hardware acceleration memory remote desktop rdp vm restart"),
     #[cfg(target_arch = "wasm32")]
     (Page::Appearance, "settings-renderer", key!("rune.renderer.title"), None, Some(key!("rune.renderer.description.web")), "graphics gpu cpu software hardware acceleration memory webgpu canvas reload"),
+    (Page::Servers, "settings-compaction", key!("rune.settings.server.row.compaction.title"), None, Some(key!("rune.settings.server.row.compaction.description")), "compact context window summary buffer tokens"),
     (Page::Terminal, "settings-shell", key!("settings.general.row.shell.title"), None, Some(key!("settings.general.row.shell.description")), "bash zsh powershell"),
 ];
 
