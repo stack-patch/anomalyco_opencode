@@ -43,6 +43,7 @@ pub(crate) enum SettingsOverlay {
     WorktreeDelete,
     GoUsage,
     ThemePicker,
+    FontPicker,
     ProviderRemoval,
 }
 
@@ -220,7 +221,7 @@ fn render_overlay_impl(s: &App, p: &Pal, cx: &mut Cx<App>, which: SettingsOverla
         SettingsOverlay::AboutNotices => pages::about::notices_dialog(s, p, cx),
         SettingsOverlay::WorktreeDelete => pages::worktrees::dialog(s, p, cx),
         SettingsOverlay::ProviderRemoval if s.settings_open() => pages::providers::confirmation(s, p, cx),
-        SettingsOverlay::ProviderRemoval | SettingsOverlay::GoUsage | SettingsOverlay::ThemePicker => Vec::new(),
+        SettingsOverlay::ProviderRemoval | SettingsOverlay::GoUsage | SettingsOverlay::ThemePicker | SettingsOverlay::FontPicker => Vec::new(),
     }
 }
 
@@ -249,6 +250,10 @@ fn dismiss_overlay_impl(s: &mut App, tx: &mut Tx, which: SettingsOverlay) {
             tx.instant();
             pages::theme_picker::dispatch(s, pages::theme_picker::Event::Closed { restore_focus: true }, tx);
         }
+        SettingsOverlay::FontPicker => {
+            tx.instant();
+            pages::font_picker::dismiss(s, tx);
+        }
         SettingsOverlay::ProviderRemoval => pages::providers::step_accounts(s, pages::providers::Event::Cancel, tx),
     }
 }
@@ -257,6 +262,7 @@ fn key_overlay_impl(s: &mut App, ev: &KeyEvent, tx: &mut Tx, which: SettingsOver
     match which {
         SettingsOverlay::GoUsage => pages::go_usage::key(s, ev, tx),
         SettingsOverlay::ThemePicker => pages::theme_picker::key(s, ev, tx),
+        SettingsOverlay::FontPicker => pages::font_picker::key(s, ev, tx),
         SettingsOverlay::AboutNotices | SettingsOverlay::WorktreeDelete | SettingsOverlay::ProviderRemoval => false,
     }
 }
